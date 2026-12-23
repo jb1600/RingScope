@@ -1,0 +1,125 @@
+name: Build RingScope unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out RingScope
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Xcode and project
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          test -f RingScope.xcodeproj/project.pbxproj
+          test -f RingScope/Info.plist
+
+      - name: Build Release for physical iPhones (unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project RingScope.xcodeproj \
+            -scheme RingScope \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/RingScopeBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Verify app and preserve Bluetooth/background configuration
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          test -d "$APP"
+          python3 - "$APP" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+
+          app = pathlib.Path(sys.argv[1])
+          with open("RingScope/Info.plist", "rb") as f:
+              source = plistlib.load(f)
+          with (app / "Info.plist").open("rb") as f:
+              built = plistlib.load(f)
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          require(built.get("CFBundleIdentifier") == "com.parasadhikary.RingScope",
+                  "Unexpected bundle ID; review project changes.")
+          require(bool(built.get("NSBluetoothAlwaysUsageDescription")),
+                  "Missing Bluetooth usage description.")
+          require("bluetooth-central" in built.get("UIBackgroundModes", []),
+                  "Missing Bluetooth background mode.")
+          require("fetch" in built.get("UIBackgroundModes", []),
+                  "Missing background fetch mode.")
+          require(bool(built.get("BGTaskSchedulerPermittedIdentifiers")),
+                  "Missing background task identifiers.")
+
+          def expand(value):
+              if isinstance(value, str):
+                  for pattern in ("$(PRODUCT_BUNDLE_IDENTIFIER)", "${PRODUCT_BUNDLE_IDENTIFIER}"):
+                      value = value.replace(pattern, built["CFBundleIdentifier"])
+                  return value
+              if isinstance(value, list):
+                  return [expand(item) for item in value]
+              if isinstance(value, dict):
+                  return {k: expand(v) for k, v in value.items()}
+              return value
+
+          # Compare upstream configuration, not hard-coded accessory UUIDs.
+          for key, value in source.items():
+              if (key.startswith(("NSBluetooth", "NSAccessorySetup", "BGTaskScheduler"))
+                  or key == "UIBackgroundModes"):
+                  require(key in built, f"Missing source setting: {key}")
+                  require(built[key] == expand(value), f"Source setting changed: {key}")
+                  print(f"{key}: {built[key]}")
+
+          accessory_support = built.get("NSAccessorySetupKitSupports",
+                                        built.get("NSAccessorySetupSupports", []))
+          require("Bluetooth" in accessory_support,
+                  "Missing AccessorySetupKit Bluetooth support.")
+          require((app / built["CFBundleExecutable"]).is_file(),
+                  "Missing app executable.")
+          print("Bundle ID:", built["CFBundleIdentifier"])
+          print("Background modes:", built["UIBackgroundModes"])
+          print("Background task IDs:", built["BGTaskSchedulerPermittedIdentifiers"])
+          print("Minimum iOS:", built.get("MinimumOSVersion"))
+          PY
+
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          lipo -verify_arch arm64 "$APP/$EXECUTABLE"
+          test ! -f "$APP/embedded.mobileprovision"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          mkdir -p "$RUNNER_TEMP/RingScopeIPA/Payload" "$GITHUB_WORKSPACE/dist"
+          ditto "$APP" "$RUNNER_TEMP/RingScopeIPA/Payload/RingScope.app"
+          cd "$RUNNER_TEMP/RingScopeIPA"
+          zip -qry "$GITHUB_WORKSPACE/dist/RingScope-unsigned.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/dist/RingScope-unsigned.ipa"
+
+      - name: Upload IPA for sideloading
+        uses: actions/upload-artifact@v4
+        with:
+          name: RingScope-unsigned-IPA
+          path: dist/RingScope-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
