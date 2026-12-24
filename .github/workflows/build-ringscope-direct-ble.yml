@@ -1,0 +1,153 @@
+name: Build RingScope Direct BLE Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out RingScope
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Enable existing direct CoreBluetooth scan path (test build only)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          import re
+
+          # This is a disposable checkout. No changes are pushed to the fork.
+          path = Path("RingScope/AccessoryAccess.swift")
+          original = path.read_text()
+          replacement = """    func launch() {
+                  // Diagnostic build: use the original iOS 17 CoreBluetooth path.
+                  // Standard Bluetooth permission is requested by CBCentralManager.
+                  ready = true
+                  if BackgroundSync.enabled { BackgroundSync.shared.background() }
+              }
+
+          """
+          updated, count = re.subn(
+              r"    func launch\(\) \{.*?(?=    func foreground\()",
+              replacement, original, flags=re.S)
+          if count != 1:
+              raise SystemExit("Unexpected AccessoryAccess.swift; review before patching.")
+          path.write_text(updated)
+
+          # Declaring AccessorySetupKit would still limit CoreBluetooth access
+          # to authorized accessories. Remove only its declarations.
+          plist = Path("RingScope/Info.plist")
+          data = plistlib.loads(plist.read_bytes())
+          expected = ("NSAccessorySetupKitSupports",
+                      "NSAccessorySetupBluetoothServices",
+                      "NSAccessorySetupBluetoothNames")
+          if not all(key in data for key in expected):
+              raise SystemExit("Unexpected Info.plist; review before patching.")
+          for key in list(data):
+              if key.startswith("NSAccessorySetup"):
+                  del data[key]
+          plist.write_bytes(plistlib.dumps(data, sort_keys=False))
+
+          # Avoid claiming AccessorySetupKit-only relaunch behavior.
+          dashboard = Path("RingScope/RingScopeApp.swift")
+          old = 'LabeledContent("Bluetooth relaunch", value: access.canSync ? "Enabled" : "Needs access")'
+          new = 'LabeledContent("Bluetooth connection", value: "Direct scan")'
+          content = dashboard.read_text()
+          if content.count(old) != 1:
+              raise SystemExit("Unexpected dashboard; review before patching.")
+          dashboard.write_text(content.replace(old, new))
+
+          print("Direct CoreBluetooth enabled. Accessory picker disabled.")
+          print("Original ring queries, authentication, history, and background code unchanged.")
+          PY
+          git diff --stat
+          git diff -- RingScope/AccessoryAccess.swift RingScope/Info.plist RingScope/RingScopeApp.swift
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild \
+            -project RingScope.xcodeproj \
+            -scheme RingScope \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/RingScopeBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CURRENT_PROJECT_VERSION=35 \
+            INFOPLIST_KEY_CFBundleDisplayName="RingScope BLE Test" \
+            build
+
+      - name: Verify direct Bluetooth and background configuration
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          python3 - "$APP" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+
+          app = pathlib.Path(sys.argv[1])
+          built = plistlib.loads((app / "Info.plist").read_bytes())
+          source = plistlib.loads(pathlib.Path("RingScope/Info.plist").read_bytes())
+
+          def require(ok, text):
+              if not ok:
+                  raise SystemExit(text)
+
+          require(built.get("CFBundleIdentifier") == "com.parasadhikary.RingScope",
+                  "Unexpected bundle identifier.")
+          require(built.get("CFBundleDisplayName") == "RingScope BLE Test",
+                  "Missing test build display name.")
+          require(bool(built.get("NSBluetoothAlwaysUsageDescription")),
+                  "Missing Bluetooth permission description.")
+          require(not any(key.startswith("NSAccessorySetup") for key in built),
+                  "AccessorySetupKit is still enabled.")
+          for key in ("UIBackgroundModes", "BGTaskSchedulerPermittedIdentifiers"):
+              require(built.get(key) == source.get(key) and bool(built.get(key)),
+                      f"Background setting changed: {key}")
+          require({"bluetooth-central", "fetch"} <= set(built["UIBackgroundModes"]),
+                  "Missing Bluetooth or fetch background mode.")
+          require("com.parasadhikary.RingScope.refresh" in built["BGTaskSchedulerPermittedIdentifiers"],
+                  "Missing background refresh identifier.")
+          require((app / built["CFBundleExecutable"]).is_file(),
+                  "Missing app executable.")
+          print("Direct BLE test build verified.")
+          print("Version:", built.get("CFBundleVersion"))
+          print("Background modes:", built["UIBackgroundModes"])
+          print("Background task IDs:", built["BGTaskSchedulerPermittedIdentifiers"])
+          PY
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          lipo "$APP/$EXECUTABLE" -verify_arch arm64
+          test ! -f "$APP/embedded.mobileprovision"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          mkdir -p "$RUNNER_TEMP/RingScopeIPA/Payload" "$GITHUB_WORKSPACE/dist"
+          ditto "$APP" "$RUNNER_TEMP/RingScopeIPA/Payload/RingScope.app"
+          cd "$RUNNER_TEMP/RingScopeIPA"
+          zip -qry "$GITHUB_WORKSPACE/dist/RingScope-Direct-BLE-Test.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/dist/RingScope-Direct-BLE-Test.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: RingScope-Direct-BLE-Test
+          path: dist/RingScope-Direct-BLE-Test.ipa
+          if-no-files-found: error
+          retention-days: 14
