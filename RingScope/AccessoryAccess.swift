@@ -69,7 +69,7 @@ final class AccessoryAccess: ObservableObject {
         message = nil
         let descriptor = ASDiscoveryDescriptor()
         descriptor.bluetoothServiceUUID = CBUUID(string: RingID.service)
-        descriptor.bluetoothNameSubstring = "Oura Ring"
+        descriptor.bluetoothNameSubstring = "Oura"
         let image = Self.ringImage
         let item: ASPickerDisplayItem
         if let id {
