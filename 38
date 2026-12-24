@@ -1,0 +1,994 @@
+name: Build RingScope Ring 5 Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        description: "Use Xcode 27 for full-screen Duo support; Intel is compatibility fallback."
+        default: xcode-27
+        options:
+          - xcode-27
+          - macos-26-intel
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out RingScope
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Enable existing direct CoreBluetooth scan path (test build only)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          import re
+
+          # This is a disposable checkout. No changes are pushed to the fork.
+          path = Path("RingScope/AccessoryAccess.swift")
+          original = path.read_text()
+          replacement = """    func launch() {
+                  // Diagnostic build: use the original iOS 17 CoreBluetooth path.
+                  // Standard Bluetooth permission is requested by CBCentralManager.
+                  ready = true
+                  if BackgroundSync.enabled { BackgroundSync.shared.background() }
+              }
+
+          """
+          updated, count = re.subn(
+              r"    func launch\(\) \{.*?(?=    func foreground\()",
+              replacement, original, flags=re.S)
+          if count != 1:
+              raise SystemExit("Unexpected AccessoryAccess.swift; review before patching.")
+          path.write_text(updated)
+
+          # Declaring AccessorySetupKit would still limit CoreBluetooth access
+          # to authorized accessories. Remove only its declarations.
+          plist = Path("RingScope/Info.plist")
+          data = plistlib.loads(plist.read_bytes())
+          expected = ("NSAccessorySetupKitSupports",
+                      "NSAccessorySetupBluetoothServices",
+                      "NSAccessorySetupBluetoothNames")
+          if not all(key in data for key in expected):
+              raise SystemExit("Unexpected Info.plist; review before patching.")
+          for key in list(data):
+              if key.startswith("NSAccessorySetup"):
+                  del data[key]
+          plist.write_bytes(plistlib.dumps(data, sort_keys=False))
+
+          # Avoid claiming AccessorySetupKit-only relaunch behavior.
+          dashboard = Path("RingScope/RingScopeApp.swift")
+          old = 'LabeledContent("Bluetooth relaunch", value: access.canSync ? "Enabled" : "Needs access")'
+          new = 'LabeledContent("Bluetooth connection", value: "Direct scan")'
+          content = dashboard.read_text()
+          if content.count(old) != 1:
+              raise SystemExit("Unexpected dashboard; review before patching.")
+          dashboard.write_text(content.replace(old, new))
+
+          print("Direct CoreBluetooth enabled. Accessory picker disabled.")
+          print("Original ring queries, authentication, history, and background code unchanged.")
+          PY
+          git diff --stat
+          git diff -- RingScope/AccessoryAccess.swift RingScope/Info.plist RingScope/RingScopeApp.swift
+
+      - name: Enable adaptive Ring 5 history and resizing
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def change(path, edits):
+              p=Path(path)
+              text=p.read_text()
+              for old,new in edits:
+                  if text.count(old) != 1:
+                      raise SystemExit(f"Unexpected source in {path}: {old[:70]}")
+                  text=text.replace(old,new,1)
+              p.write_text(text)
+
+          change("RingScope/BackgroundSync.swift", [
+              ('    static var hardware: Data? { UserDefaults.standard.data(forKey: "RingScope.authenticatedHardware") }',
+               '''    // A read-only profile is not an authenticated enrollment.
+              static let directHardwareKey = "RingScope.directReadHardware"
+              static var directHardware: Data? { UserDefaults.standard.data(forKey: directHardwareKey) }
+              static var authenticatedHardware: Data? { UserDefaults.standard.data(forKey: "RingScope.authenticatedHardware") }
+              static var directMode: Bool { authenticatedHardware == nil && directHardware != nil }
+              static var hardware: Data? { authenticatedHardware ?? directHardware }'''),
+              ('        guard let hardware else { return false }\n        return UserDefaults.standard.data(forKey: "frequentPulseRing") == hardware',
+               '        guard !directMode, let hardware else { return false }\n        return UserDefaults.standard.data(forKey: "frequentPulseRing") == hardware'),
+              ('        try RingKey.allowLockedSync(on, for: id)',
+               '        if !Self.directMode { try RingKey.allowLockedSync(on, for: id) }')
+          ])
+
+          change("RingScope/RingLink.swift", [
+              ('private enum Intent { case status, verify, afterReset }',
+               'private enum Intent { case status, verify, afterReset, directRead }'),
+              ('    private var intent: Intent = .status',
+               '''    private var intent: Intent = .status
+              private var directSession = false
+              var directProfile: Bool { BackgroundSync.directMode }
+              private var compatibleDirectVersion: Bool {
+                  versions?.api == "2.1.0" && versions?.firmware == "2.2.14"
+              }'''),
+              ('return UserDefaults.standard.data(forKey: approvedRing) != nil',
+               'return BackgroundSync.hardware != nil'),
+              ('guard feature.canConfigure, recordingFeatures.contains(feature), isActive, hasActiveRing, !syncing else { return }',
+               'guard !directProfile, feature.canConfigure, recordingFeatures.contains(feature), isActive, hasActiveRing, !syncing else { return }'),
+              ('        guard let id = BackgroundSync.hardware else { return }\n        UserDefaults.standard.set(on ? id : nil, forKey: "frequentPulseRing")',
+               '        guard !directProfile, let id = BackgroundSync.hardware else { return }\n        UserDefaults.standard.set(on ? id : nil, forKey: "frequentPulseRing")'),
+              ('            syncFeedback = on ? "Locked-phone sync enabled." : "The key now requires an unlocked iPhone."',
+               '''            syncFeedback = on ? "Locked-phone sync enabled." :
+                          (directProfile ? "Locked-phone sync disabled." : "The key now requires an unlocked iPhone.")'''),
+              ('        start(.verify, target: id)\n    }\n\n    private func closeForegroundStore()',
+               '        start(directProfile ? .directRead : .verify, target: id)\n    }\n\n    private func closeForegroundStore()'),
+              ('if let id = UserDefaults.standard.data(forKey: approvedRing), !loadArchive(for: id)',
+               'if let id = BackgroundSync.hardware, !loadArchive(for: id)'),
+              ('            start(.verify, target: saved)\n        } else if phase == .failed',
+               '            start(.verify, target: saved)\n        } else if let saved = BackgroundSync.directHardware {\n            start(.directRead, target: saved)\n        } else if phase == .failed'),
+              ('        intent = operation\n', '        intent = operation\n        directSession = false\n'),
+              ('callback(error == nil && !cancelled && authenticated, didReachRing',
+               'callback(error == nil && !cancelled && (authenticated || directSession), didReachRing'),
+              ('else if automatic && error == nil && !cancelled && authenticated && !caughtUp && pages >= 64',
+               'else if automatic && error == nil && !cancelled && (authenticated || directSession) && !caughtUp && pages >= 64'),
+              ('if intent == .verify || AccessoryAccess.shared.peripheral != nil, let id = peripheralID,',
+               'if intent == .verify || intent == .directRead || AccessoryAccess.shared.peripheral != nil, let id = peripheralID,'),
+              ('''            if authenticated, !locked {
+                          return readModes()
+                      }
+          ''', '''            if authenticated, !locked {
+                          return readModes()
+                      }
+                      // Ring 5 diagnostic route: only the observed firmware/API and a
+                      // positive battery/status response. The ring itself must accept
+                      // each read. Never create a key or set authenticated=true here.
+                      if !authenticated, compatibleDirectVersion,
+                         intent == .status || intent == .directRead {
+                          guard let id = fingerprint, !hasSavedKey, !locked,
+                                freshBattery != nil, results[.heart] != nil,
+                                results[.heart] != .malformed else {
+                              return finish("Read-only sync unavailable: ring denied or returned an unsupported status.")
+                          }
+                          if intent == .directRead {
+                              guard verificationTarget == id, BackgroundSync.directHardware == id,
+                                    directProfile else { return finish("Saved read-only ring did not match.") }
+                          } else {
+                              guard !inBackground, !hasActiveRing else { return finish("Read-only setup must start in the foreground.") }
+                          }
+                          directSession = true
+                          note("Ring 5 read-only history test; no enrollment or key changes")
+                          if inBackground {
+                              return fetchHistory(start: workerCursor > 600 ? workerCursor-600 : 0)
+                          }
+                          if intent == .directRead {
+                              if archive?.id != id {
+                                  guard loadArchive(for: id) else { return finish("Unlock the iPhone to open history.") }
+                              }
+                              return syncHistory()
+                          }
+                          oldCursor = 0
+                          return fetchHistory(start: 0)
+                      }
+                      if intent == .directRead {
+                          return finish("Ring firmware or API changed. Read-only history paused.")
+                      }
+          '''),
+              ('''            do {
+                          hasSavedKey = try RingKey.contains(id)''',
+               '''            // Direct profiles use no application key. Their fingerprint was
+                      // already matched above before the first history request.
+                      if intent == .directRead {
+                          guard directProfile, id == BackgroundSync.directHardware,
+                                compatibleDirectVersion else {
+                              return finish("Read-only ring identity or firmware changed.")
+                          }
+                          return queryNext()
+                      }
+                      do {
+                          hasSavedKey = try RingKey.contains(id)'''),
+              ('guard authenticated, let selected, let tx, selected.state == .connected else {\n            return finish("History isn’t available on this connection.")',
+               'guard authenticated || directSession, let selected, let tx, selected.state == .connected else {\n            return finish("History isn’t available on this connection.")'),
+              ('    private func handleHistory(_ data: Data) {\n        guard authenticated else { return }',
+               '    private func handleHistory(_ data: Data) {\n        guard authenticated || directSession else { return }'),
+              ('''            guard let archive else { return finish("History store unavailable.") }
+                      let new = try archive.save(page)''',
+               '''            if directSession, archive == nil {
+                          guard let id = fingerprint, !hasActiveRing else {
+                              return finish("Read-only history store unavailable.")
+                          }
+                          if page.records.isEmpty {
+                              note("Read-only page: \\(page.events) events, no recognized records")
+                              if let next = page.resume, pages < 8 { return fetchHistory(start: next) }
+                              return finish("No recognizable history yet. Wear the ring and check again.")
+                          }
+                          // Only create a completely protected local archive after a
+                          // complete page with recognized records is actually received.
+                          archive = try RingArchive(id)
+                      }
+                      guard let archive else { return finish("History store unavailable.") }
+                      let new = try archive.save(page)
+                      if directSession, !directProfile {
+                          guard let id = fingerprint, let selected, archive.id == id,
+                                !page.records.isEmpty, BackgroundSync.authenticatedHardware == nil else {
+                              return finish("Read-only profile was not saved.")
+                          }
+                          UserDefaults.standard.set(id, forKey: BackgroundSync.directHardwareKey)
+                          UserDefaults.standard.set(selected.identifier.uuidString, forKey: "knownPeripheral")
+                          note("Read-only local profile activated; no authentication key was created")
+                      }
+                      if directSession, let id = fingerprint, let level = freshBattery {
+                          BatteryAlerts.shared.observe(level, ring: id)
+                          UserDefaults.standard.set(level <= 20, forKey: "ringBatteryLow")
+                      }'''),
+              ('finish("The ring asked for authentication again during the history read.")',
+               'finish(directSession ? "The ring requires authentication for history. No key changed." : "The ring asked for authentication again during the history read.")')
+          ])
+
+          change("RingScope/RingScopeApp.swift", [
+              ('Text(wide ? "Oura Ring 4" : "RingScope")',
+               'Text(wide ? (link.directProfile ? "Oura Ring 5" : "Oura Ring 4") : "RingScope")'),
+              ('''    private var summary: some View {
+                  VStack(alignment: .leading, spacing: 0) {''',
+               '''    private var summary: some View {
+                  VStack(alignment: .leading, spacing: 0) {
+                      if link.directProfile {
+                          Text("Ring 5 experimental · read-only history. Sensor values and estimated times are not validated.")
+                              .font(.caption).foregroundStyle(.orange).padding(.vertical, 8)
+                      }'''),
+              ('''                        Toggle("Live heart rate", isOn: Binding(get: { link.frequentPulse }, set: link.setFrequentPulse))
+                                      .tint(mint)''',
+               '''                        if !link.directProfile {
+                                      Toggle("Live heart rate", isOn: Binding(get: { link.frequentPulse }, set: link.setFrequentPulse))
+                                          .tint(mint)
+                                  } else {
+                                      LabeledContent("Live heart rate", value: "Not verified")
+                                  }'''),
+              ('''                    Section {
+                                  ForEach(link.recordingFeatures, id: \\.self) { feature in''',
+               '''                    if link.directProfile {
+                                  Section("Experimental Ring 5") {
+                                      Text("Read-only sync. Existing sensors are not reconfigured, enrollment is unchanged, and readings may be inaccurate. Compare against the official Oura app.")
+                                          .font(.caption)
+                                  }
+                              } else {
+                              Section {
+                                  ForEach(link.recordingFeatures, id: \\.self) { feature in'''),
+              ('''                    footer: { Text("Blood oxygen is measured during sleep. Extra sensors use more battery. Switches update after the ring confirms the change.") }
+                          }''',
+               '''                    footer: { Text("Blood oxygen is measured during sleep. Extra sensors use more battery. Switches update after the ring confirms the change.") }
+                              }
+                          }''')
+          ])
+
+          print("Adaptive read-only mode patched; key registration and authentication protocol unchanged.")
+
+          change("RingScope/RingScopeApp.swift", [
+              ('    private var wide: Bool { horizontal == .regular && link.hasActiveRing }',
+               """    @State private var viewportWidth: CGFloat = 0
+              private var wide: Bool {
+                  link.hasActiveRing && (viewportWidth > 0 ? viewportWidth >= 680 : horizontal == .regular)
+              }"""),
+              ('        .sheet(isPresented: $showSession) { session }',
+               '        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }\n        .sheet(isPresented: $showSession) { session }')
+          ])
+          change("RingScope/MetricView.swift", [
+              ('        NavigationStack {\n            List {\n                Section {',
+               """        NavigationStack {
+                      List {
+                          if link.directProfile {
+                              Text("Experimental Ring 5 data; sensor values and time estimates are not validated.")
+                                  .font(.caption).foregroundStyle(.orange)
+                          }
+                          Section {""")
+          ])
+          PY
+          git diff --stat
+
+      - name: Add Ring 5 diagnostics, safe live probe and alerts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          def change(path, edits):
+              p=Path(path); t=p.read_text()
+              for a,b in edits:
+                  if t.count(a)!=1: raise SystemExit(f"Unexpected source {path}: {a[:100]} ({t.count(a)})")
+                  t=t.replace(a,b,1)
+              p.write_text(t)
+
+          # Capture completed page event shape metadata, including unknown types.
+          # Raw body samples are opt-in and bounded; never capture firmware/auth packets.
+          change("Shared/RingHistory.swift",[
+           ('    private(set) var records = [SensorRecord]()','''    private(set) var records = [SensorRecord]()
+              private(set) var diagnosticShapes: [String:Int] = [:]
+              private(set) var diagnosticSamples: [SensorRecord] = []
+              private(set) var diagnosticOlder = 0
+              var captureDiagnosticSamples = false'''),
+           ('            guard ticks >= start else { continue }','''            let shape = String(format: "%02X/%d", tag, length - 4)
+                      diagnosticShapes[shape, default: 0] += 1
+                      if ticks < start { diagnosticOlder += 1 }
+                      if captureDiagnosticSamples {
+                          let body = b[(index+6)..<next].map { String(format: "%02x", $0) }.joined()
+                          diagnosticSamples.append(SensorRecord(ringTicks: ticks, type: tag, payloadHex: body))
+                      }
+                      guard ticks >= start else { continue }''')
+          ])
+
+          # Separate read-only profile from Ring 4 enrollment. Never chart unvalidated
+          # generation-specific records or mark them as authenticated.
+          change("RingScope/BackgroundSync.swift",[
+           ('static var enabled: Bool { allowed && !UserDefaults.standard.bool(forKey: "pollingPaused") }',
+            'static var enabled: Bool { allowed && (directMode || !UserDefaults.standard.bool(forKey: "pollingPaused")) }'),
+           ('if on { try HistoryInbox(id: id).prepare() }','if on && !Self.directMode { try HistoryInbox(id: id).prepare() }')
+          ])
+          change("RingScope/RingLink.swift",[
+           ('return BackgroundSync.hardware != nil','return BackgroundSync.authenticatedHardware != nil'),
+           ('    var directProfile: Bool { BackgroundSync.directMode }','''    var directProfile: Bool { BackgroundSync.directMode }
+              @Published private(set) var diagnosticReady = BackgroundSync.directMode
+              @Published var diagnosticAuto = UserDefaults.standard.bool(forKey: "ring5DiagnosticAuto") {
+                  didSet { UserDefaults.standard.set(diagnosticAuto, forKey: "ring5DiagnosticAuto") }
+              }
+              @Published var captureRingSamples = false
+              @Published var probeStandardHeart = true
+              @Published private(set) var diagnosticReport = ""
+              @Published private(set) var diagnosticRawReport = ""
+              @Published private(set) var diagnosticStatus = ""
+              @Published private(set) var standardHeartStatus = "Not checked"
+              @Published private(set) var standardHeartBPM: Int?
+              private var standardHeartAt: Date?
+              private let standardHRService = CBUUID(string: "180D")
+              private let standardHRMeasurement = CBUUID(string: "2A37")
+              private var standardHR: CBCharacteristic?
+              private var standardHRAvailable: CBService?
+              private var standardHRListening = false
+              private var diagnosticShapes: [String:Int] = [:]
+              private var diagnosticSamples: [SensorRecord] = []
+              private var diagnosticSampleCounts: [String:Int] = [:]
+              private var diagnosticPageLines: [String] = []
+              private var diagnosticRecognized = 0
+              private var diagnosticOlder = 0
+              private var diagnosticLimit = 64
+              private var collectRaw = false
+              private var automaticDiagnosticCheck = false
+              private var diagnosticCursor: UInt32 {
+                  UInt32(clamping: UserDefaults.standard.integer(forKey: "ring5DiagnosticCursor"))
+              }
+
+              func restartDiagnosticHistory() {
+                  guard !phase.busy else { return }
+                  UserDefaults.standard.removeObject(forKey: "ring5DiagnosticCursor")
+                  diagnosticStatus = "Next check starts from the beginning."
+              }
+
+              // Standard Bluetooth SIG HRS only. No proprietary mode writes, and no
+              // inference of BPM from the Ring 5's ambiguous nine-byte status response.
+              static func standardBPM(_ data: Data) -> Int? {
+                  let b = Array(data)
+                  guard b.count >= 2, b[0] & 0xe0 == 0 else { return nil }
+                  let f = b[0]
+                  if f & 4 != 0 && f & 2 == 0 { return nil }
+                  let wide = f & 1 != 0
+                  let base = wide ? 3 : 2
+                  guard b.count >= base else { return nil }
+                  let end = base + (f & 8 != 0 ? 2 : 0)
+                  guard b.count >= end else { return nil }
+                  let rest = b.count - end
+                  guard f & 16 != 0 ? rest >= 2 && rest.isMultiple(of: 2) : rest == 0 else { return nil }
+                  let rate = Int(b[1]) + (wide ? Int(b[2]) * 256 : 0)
+                  return (1...65535).contains(rate) ? rate : nil
+              }
+
+              private func diagnosticFinished(_ summary: String) {
+                  historySummary = summary
+                  diagnosticStatus = summary
+                  if !inBackground, !automaticDiagnosticCheck, probeStandardHeart,
+                     let selected, let hrs = standardHRAvailable, selected.state == .connected {
+                      standardHRListening = true
+                      standardHeartStatus = "Looking for live measurements"
+                      phase = .pulse
+                      selected.discoverCharacteristics([standardHRMeasurement], for: hrs)
+                      deadline?.invalidate()
+                      deadline = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
+                          guard let self else { return }
+                          self.standardHeartStatus = self.standardHeartAt == nil ? "No live samples received" : "Sample received; session ended"
+                          self.finish()
+                      }
+                      return
+                  }
+                  finish()
+              }
+
+              private func prepareDiagnosticReport() {
+                  guard directSession, !inBackground, !automaticDiagnosticCheck else { return }
+                  let version = versions.map { "Firmware \\($0.firmware), API \\($0.api)" } ?? "Unknown firmware"
+                  let shapes = diagnosticShapes.keys.sorted().map { "\\($0): \\(diagnosticShapes[$0] ?? 0)" }
+                  let header = ["RingScope Ring 5 diagnostic v38", version,
+                                "Complete pages: \\(diagnosticPageLines.count); event frames: \\(historyCount)",
+                                "Known Ring 4 categories (not validated): \\(diagnosticRecognized)",
+                                "Events older than requested cursor: \\(diagnosticOlder)",
+                                "Standard heart service: \\(standardHeartStatus)",
+                                "Event type / body byte count: frame count"]
+                  diagnosticReport = (header + shapes + ["Page details:"] + diagnosticPageLines).joined(separator: "\\n")
+                  if collectRaw {
+                      var samples = [diagnosticReport, "", "PRIVATE: undecoded sensor bytes, relative ring ticks; no keys or firmware reply."]
+                      samples.append(SensorRecord.csv(diagnosticSamples))
+                      if case let .heartPayload(bytes) = results[.heart] {
+                          samples.append("Daytime status body (not BPM): " + bytes.map { String(format: "%02x", $0) }.joined())
+                      }
+                      diagnosticRawReport = samples.joined(separator: "\\n")
+                  }
+              }
+
+              private func processDiagnosticPage() {
+                  guard let id = fingerprint, let selected, !hasActiveRing else { return finish("Read-only identity unavailable.") }
+                  if !diagnosticReady && !inBackground {
+                      guard BackgroundSync.authenticatedHardware == nil else { return finish("An enrolled ring already exists.") }
+                      UserDefaults.standard.set(id, forKey: BackgroundSync.directHardwareKey)
+                      UserDefaults.standard.set(selected.identifier.uuidString, forKey: "knownPeripheral")
+                      diagnosticReady = true
+                      note("Saved read-only Bluetooth identity; no enrollment or key writes")
+                      BatteryAlerts.shared.foreground()
+                  }
+                  guard BackgroundSync.directHardware == id else { return finish("Read-only identity changed.") }
+                  if let level = freshBattery {
+                      BatteryAlerts.shared.observe(level, ring: id)
+                      UserDefaults.standard.set(level <= 20, forKey: "ringBatteryLow")
+                  }
+                  historyCount += page.events
+                  diagnosticShapes.merge(page.diagnosticShapes, uniquingKeysWith: +)
+                  diagnosticRecognized += page.records.count
+                  diagnosticOlder += page.diagnosticOlder
+                  diagnosticPageLines.append("Page \\(pages): \\(page.events) events; \\(page.records.count) known categories; \\(page.diagnosticOlder) before cursor; more: \\(page.resume != nil)")
+                  if collectRaw {
+                      for sample in page.diagnosticSamples where diagnosticSamples.count < 200 {
+                          let shape = String(format: "%02X/%d", sample.type, sample.payloadHex.count / 2)
+                          if diagnosticSampleCounts[shape, default: 0] < 8 {
+                              diagnosticSamples.append(sample)
+                              diagnosticSampleCounts[shape, default: 0] += 1
+                          }
+                      }
+                  }
+                  note("Read-only page \\(pages): \\(page.events) events · \\(page.records.count) known categories")
+                  checkedAt = Date()
+                  let next = page.resume
+                  // Never advance the manual diagnostic cursor on background or auto checks.
+                  // On a complete scan allow the next pass to revisit the last timestamp.
+                  if !inBackground && !automaticDiagnosticCheck {
+                      if let next, next > page.start {
+                          UserDefaults.standard.set(Int(next), forKey: "ring5DiagnosticCursor")
+                      } else if let last = page.lastTick, last >= page.start {
+                          UserDefaults.standard.set(Int(last), forKey: "ring5DiagnosticCursor")
+                      }
+                  }
+                  if let next, next > page.start, pages < diagnosticLimit,
+                     Date().timeIntervalSince(began) < (inBackground ? 8 : 80) {
+                      return fetchHistory(start: next)
+                  }
+                  let more = next != nil
+                  let summary = "Received \\(historyCount) event frames · " + (more ? "more history available." : "scan complete.") +
+                      " Health data decoding not validated."
+                  caughtUp = !more
+                  diagnosticFinished(summary)
+              }'''),
+           ('guard isActive, let archive, UIApplication.shared.isProtectedDataAvailable else {','''if directProfile {
+                      guard isActive, UIApplication.shared.isProtectedDataAvailable, let id = BackgroundSync.directHardware else { return }
+                      do {
+                          try BackgroundSync.shared.configure(on, id: id, cursor: 0)
+                          lockedSync = BackgroundSync.allowed
+                          syncFeedback = on ? "Background read-only checks enabled; iOS controls timing." : "Background checks disabled."
+                      } catch { syncFeedback = "Could not change background access." }
+                      return
+                  }
+                  guard isActive, let archive, UIApplication.shared.isProtectedDataAvailable else {'''),
+           ('if automatic && lockedSync { BackgroundSync.shared.background() }','if (automatic || directProfile) && lockedSync { BackgroundSync.shared.background() }'),
+           ('if let id = BackgroundSync.hardware, !loadArchive(for: id)', 'if let id = BackgroundSync.authenticatedHardware, !loadArchive(for: id)'),
+           ('        guard automatic, isActive, hasActiveRing, AccessoryAccess.shared.canSync,','''        if let at = standardHeartAt, Date().timeIntervalSince(at) >= 6 { standardHeartBPM = nil }
+                  if directProfile {
+                      lastBackground = BackgroundSync.lastCheck
+                      guard diagnosticAuto, isActive, !phase.busy, !permissionDenied,
+                            AccessoryAccess.shared.canSync, let id = BackgroundSync.directHardware else { return }
+                      if let nextSync, nextSync > Date() { return }
+                      automaticDiagnosticCheck = true
+                      start(.directRead, target: id)
+                      return
+                  }
+                  guard automatic, isActive, hasActiveRing, AccessoryAccess.shared.canSync,'''),
+           ('        intent = operation\n        directSession = false','''        intent = operation
+                  directSession = false
+                  standardHeartStatus = "Not checked"
+                  standardHeartBPM = nil
+                  standardHeartAt = nil
+                  standardHR = nil
+                  standardHRAvailable = nil
+                  standardHRListening = false
+                  diagnosticShapes = [:]
+                  diagnosticSamples = []
+                  diagnosticSampleCounts = [:]
+                  diagnosticPageLines = []
+                  diagnosticRecognized = 0
+                  diagnosticOlder = 0
+                  diagnosticLimit = inBackground || automaticDiagnosticCheck ? 4 : 64
+                  collectRaw = captureRingSamples && !inBackground && !automaticDiagnosticCheck
+                  if !inBackground && !automaticDiagnosticCheck {
+                      diagnosticReport = ""
+                      diagnosticRawReport = ""
+                  }'''),
+           ('        guard phase.busy else { return }\n        livePulse = PulsePreview()','''        guard phase.busy else { return }
+                  if standardHRListening, let selected, let standardHR, standardHR.isNotifying {
+                      selected.setNotifyValue(false, for: standardHR)
+                  }
+                  standardHRListening = false
+                  standardHeartBPM = nil
+                  prepareDiagnosticReport()
+                  if directProfile && !inBackground { nextSync = Date().addingTimeInterval(60) }
+                  automaticDiagnosticCheck = false
+                  livePulse = PulsePreview()'''),
+           ('        p.discoverServices([service])','        p.discoverServices(inBackground ? [service] : [service, standardHRService])'),
+           ('        note("Oura service discovered")','''        standardHRAvailable = p.services?.first(where: { $0.uuid == standardHRService })
+                  standardHeartStatus = standardHRAvailable == nil ? "Standard heart-rate service not exposed" : "Standard heart-rate service found"
+                  note("Oura service discovered")'''),
+           ('        guard p === selected, s.uuid == service else { return }','''        guard p === selected else { return }
+                  if s.uuid == standardHRService, standardHRListening {
+                      guard error == nil, let hr = s.characteristics?.first(where: {
+                          $0.uuid == standardHRMeasurement && ($0.properties.contains(.notify) || $0.properties.contains(.indicate))
+                      }) else {
+                          standardHeartStatus = "No standard heart-rate measurement channel"
+                          return finish()
+                      }
+                      standardHR = hr
+                      p.setNotifyValue(true, for: hr)
+                      return
+                  }
+                  guard s.uuid == service else { return }'''),
+           ('        guard p === selected, c === rx else { return }\n        guard error == nil, c.isNotifying else {','''        guard p === selected else { return }
+                  if c === standardHR, standardHRListening {
+                      if error != nil || !c.isNotifying {
+                          standardHeartStatus = "Standard heart-rate subscription not available"
+                          finish()
+                      } else { standardHeartStatus = "Listening for live measurements" }
+                      return
+                  }
+                  guard c === rx else { return }
+                  guard error == nil, c.isNotifying else {'''),
+           ('        guard p === selected, c === rx else { return }\n        if error != nil, inBackground','''        guard p === selected else { return }
+                  if c === standardHR, standardHRListening {
+                      if error == nil, let data = c.value, let rate = Self.standardBPM(data) {
+                          standardHeartBPM = rate
+                          standardHeartAt = Date()
+                          standardHeartStatus = "Standard BLE sample received (experimental)"
+                      } else {
+                          standardHeartBPM = nil
+                      }
+                      return
+                  }
+                  guard c === rx else { return }
+                  if error != nil, inBackground'''),
+           ('''                if inBackground {
+                              return fetchHistory(start: workerCursor > 600 ? workerCursor-600 : 0)
+                          }
+                          if intent == .directRead {
+                              if archive?.id != id {
+                                  guard loadArchive(for: id) else { return finish("Unlock the iPhone to open history.") }
+                              }
+                              return syncHistory()
+                          }
+                          oldCursor = 0
+                          return fetchHistory(start: 0)''',
+            '''                // Background/auto checks are bounded and do not move the
+                          // manual history cursor or replace the foreground report.
+                          return fetchHistory(start: diagnosticCursor)'''),
+           ('        page = HistoryPage(start: start)\n        note("Requesting stored events', '        page = HistoryPage(start: start)\n        page.captureDiagnosticSamples = directSession && collectRaw\n        note("Requesting stored events'),
+           ('            guard page.complete else { return }\n            let previous = latestEvent','            guard page.complete else { return }\n            if directSession { return processDiagnosticPage() }\n            let previous = latestEvent')
+          ])
+          # Remove unreachable direct archive activation from the prior beta.
+          p=Path("RingScope/RingLink.swift"); t=p.read_text()
+          a=t.index("            if directSession, archive == nil {")
+          b=t.index("            if let oldCursor { lateRecords",a)
+          t=t[:a]+'''            guard let archive else { return finish("History store unavailable.") }
+                      let new = try archive.save(page)
+          '''+t[b:]; p.write_text(t)
+
+          change("RingScope/BatteryAlerts.swift",[
+           ('    func foreground() {','''    @Published private(set) var testFeedback = ""
+              func testNotification() {
+                  guard UIApplication.shared.applicationState == .active else { return }
+                  Task { @MainActor in
+                      var status = await center.notificationSettings().authorizationStatus
+                      if status == .notDetermined {
+                          _ = try? await center.requestAuthorization(options: [.alert, .sound])
+                          status = await center.notificationSettings().authorizationStatus
+                      }
+                      permission = status
+                      guard status == .authorized || status == .provisional || status == .ephemeral else {
+                          testFeedback = "Notifications are disabled in iOS Settings."
+                          return
+                      }
+                      let content = UNMutableNotificationContent()
+                      content.title = "RingScope notification test"
+                      content.body = "This is a test, not a health warning."
+                      content.sound = .default
+                      do {
+                          try await center.add(UNNotificationRequest(identifier: "RingScope.test", content: content, trigger: nil))
+                          testFeedback = "Test notification submitted."
+                      } catch { testFeedback = "Could not schedule the test." }
+                  }
+              }
+
+              func foreground() {''')
+          ])
+
+          change("RingScope/RingScopeApp.swift",[
+           ('                if link.hasActiveRing {\n                    Section {\n                        Toggle("Auto-sync every minute",','''                if !link.hasActiveRing {
+                              Section("Ring 5 diagnostics") {
+                                  Toggle("Capture private raw samples", isOn: $link.captureRingSamples).disabled(link.phase.busy)
+                                  Toggle("Probe standard live heart rate", isOn: $link.probeStandardHeart).disabled(link.phase.busy)
+                                  Text("Raw export is optional and may contain private health data. Enable before a manual check. No data is sent automatically.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                                  LabeledContent("Live heart rate", value: link.standardHeartStatus)
+                                  if let bpm = link.standardHeartBPM {
+                                      LabeledContent("Experimental live sample", value: "\\(bpm) BPM")
+                                  }
+                                  if !link.diagnosticStatus.isEmpty { Text(link.diagnosticStatus).font(.caption) }
+                                  Button("Restart history from beginning") { link.restartDiagnosticHistory() }.disabled(link.phase.busy)
+                                  if !link.diagnosticReport.isEmpty {
+                                      ShareLink(item: link.diagnosticReport) {
+                                          Label("Share diagnostic summary", systemImage: "square.and.arrow.up")
+                                      }
+                                  }
+                                  if !link.diagnosticRawReport.isEmpty {
+                                      ShareLink(item: link.diagnosticRawReport) {
+                                          Label("Share private raw samples", systemImage: "square.and.arrow.up")
+                                      }
+                                  }
+                              }
+                              if link.diagnosticReady {
+                                  Section("Read-only Bluetooth sync") {
+                                      Toggle("Foreground automatic checks", isOn: $link.diagnosticAuto)
+                                      Toggle("Sync while locked", isOn: Binding(get: { link.lockedSync }, set: link.setLockedSync))
+                                      LabeledContent("Background App Refresh", value: alerts.refresh == .available ? "On" : "Unavailable")
+                                      if let last = link.lastBackground {
+                                          LabeledContent("Last background check") { Text(last, style: .time) }
+                                      }
+                                      if let feedback = link.syncFeedback { Text(feedback).font(.caption) }
+                                      Text("iOS controls background timing. Background reads are limited and cannot provide continuous monitoring.")
+                                          .font(.caption)
+                                  }
+                                  Section("Battery notification") {
+                                      Toggle("20% battery alert", isOn: Binding(get: { alerts.enabled }, set: alerts.setEnabled))
+                                  }
+                              }
+                              Section("Notifications") {
+                                  Button("Send test notification") { alerts.testNotification() }
+                                  if !alerts.testFeedback.isEmpty { Text(alerts.testFeedback).font(.caption) }
+                                  Button("Open notification settings") {
+                                      if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                                  }
+                                  Text("Health alerts are disabled until Ring 5 measurements are verified. Not an emergency monitor.")
+                                      .font(.caption).foregroundStyle(.secondary)
+                              }
+                          }
+                          if link.hasActiveRing {
+                              Section {
+                                  Toggle("Auto-sync every minute",'''),
+           ('                        } else {\n                            readings\n                        }','''                        } else {
+                                      readings
+                                      if link.diagnosticReady {
+                                          HStack {
+                                              VStack(alignment: .leading, spacing: 4) {
+                                                  Text("Live heart rate").font(.headline)
+                                                  Text(link.standardHeartStatus).font(.caption).foregroundStyle(.secondary)
+                                              }
+                                              Spacer()
+                                              Text(link.standardHeartBPM.map { "\\($0) BPM" } ?? "—")
+                                                  .font(.title3.monospacedDigit()).foregroundStyle(mint)
+                                          }.padding().background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))
+                                          if !link.diagnosticStatus.isEmpty {
+                                              Text(link.diagnosticStatus).font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+                                          }
+                                      }
+                                  }'''),
+           ('                        Text(wide ? (link.directProfile ? "Oura Ring 5" : "Oura Ring 4") : "RingScope").font(.title2.bold()).tracking(-0.7)',
+            '                        Text(link.diagnosticReady ? "RingScope · Ring 5" : (wide ? "Oura Ring 4" : "RingScope")).font(.title2.bold()).tracking(-0.7)'),
+           ('Text("RingScope checks firmware, battery and daytime heart rate. After successful authentication it also reads up to 8,192 stored events per sync. Live heart rate listens for new readings while the app is open.")',
+            'Text("Ring 5 checks firmware, battery and stored event frames without enrollment. Diagnostic scans can read up to 8,192 frames per manual check. Only standard live heart-rate measurements are displayed; proprietary readings need validation.")'),
+           ('Text("Set up this ring registers a key for a new Ring 4. Only use it for your own ring that has never been set up. The key stays in this iPhone’s Keychain. Switching phones or apps may require a reset.")',
+            'Text("Do not reset or enroll your existing Ring 5 for this diagnostic build. The Ring 4 enrollment path is separate.")')
+          ])
+          print("Ring 5 diagnostic patch applied")
+
+          # Fix remembered peripheral lookup for the independent read-only profile.
+          change("RingScope/RingLink.swift",[
+           ('guard hasActiveRing, let text = UserDefaults.standard.string(forKey: "knownPeripheral")',
+            'guard hasActiveRing || directProfile, let text = UserDefaults.standard.string(forKey: "knownPeripheral")'),
+           ('else if automatic && error == nil && !cancelled && (authenticated || directSession) && !caughtUp && pages >= 64',
+            'else if automatic && error == nil && !cancelled && authenticated && !caughtUp && pages >= 64'),
+           ('        if let at = standardHeartAt, Date().timeIntervalSince(at) >= 6 { standardHeartBPM = nil }',
+            '        if let at = standardHeartAt, standardHeartBPM != nil, Date().timeIntervalSince(at) >= 6 { standardHeartBPM = nil }'),
+           ('            lastBackground = BackgroundSync.lastCheck\n            guard diagnosticAuto',
+            '            if lastBackground != BackgroundSync.lastCheck { lastBackground = BackgroundSync.lastCheck }\n            guard diagnosticAuto'),
+           ('        diagnosticStatus = summary\n        if !inBackground',
+            '        diagnosticStatus = summary\n        if !inBackground'),
+           ('    func restartDiagnosticHistory() {','''    func clearDiagnosticSamples() {
+                  diagnosticRawReport = ""
+                  diagnosticSamples = []
+                  diagnosticSampleCounts = [:]
+                  captureRingSamples = false
+              }
+
+              func restartDiagnosticHistory() {'''),
+           ('        let header = ["RingScope Ring 5 diagnostic v38", version,','''        let header = ["RingScope Ring 5 diagnostic v38", version,
+                                "Events may overlap between pages; counters are not unique health readings.",'''),
+           ('        if !diagnosticReady && !inBackground {','        let firstProfile = !diagnosticReady && !inBackground\n        if firstProfile {'),
+           ('        if let level = freshBattery {\n            BatteryAlerts.shared.observe(level, ring: id)',
+            '        if pages == 1, let level = freshBattery {\n            BatteryAlerts.shared.observe(level, ring: id)'),
+           ('        if standardHRListening, let selected, let standardHR, standardHR.isNotifying {',
+            '''        if standardHRListening, let selected, let standardHR, standardHR.isNotifying {'''),
+           ('        standardHRListening = false\n        standardHeartBPM = nil\n        prepareDiagnosticReport()',
+            '''        if standardHRListening && (cancelled || error != nil) {
+                      standardHeartStatus = "Live probe ended"
+                  }
+                  standardHRListening = false
+                  standardHeartBPM = nil
+                  if directSession, let error { diagnosticStatus = error }
+                  prepareDiagnosticReport()'''),
+           ('            if !inBackground && !automaticDiagnosticCheck {','            if !inBackground && !automaticDiagnosticCheck {') # removed below if not present
+          ][:-1])
+          # Use a width-responsive two-column layout even before Ring 5 data is decoded.
+          change("RingScope/RingScopeApp.swift",[
+           ('''                        Spacer(minLength: 10)
+                                  RingArtwork(active: link.phase.busy)''',
+            '''                        let spacious = proxy.size.width >= 680
+                                  let arrangement = spacious ? AnyLayout(HStackLayout(alignment: .center, spacing: 32)) : AnyLayout(VStackLayout(spacing: 0))
+                                  arrangement {
+                                  VStack(spacing: 10) {
+                                  Spacer(minLength: 10)
+                                  RingArtwork(active: link.phase.busy)'''),
+           ('''                        }.multilineTextAlignment(.center)
+                                  Spacer(minLength: 24)
+                                  if link.phase == .choosing''',
+            '''                        }.multilineTextAlignment(.center)
+                                  Spacer(minLength: 10)
+                                  }.frame(maxWidth: spacious ? .infinity : 520)
+                                  VStack(spacing: 0) {
+                                  Spacer(minLength: 24)
+                                  if link.phase == .choosing'''),
+           ('''                        }.font(.footnote).foregroundStyle(.secondary).padding(.top, 14)
+                              }
+                          }''',
+            '''                        }.font(.footnote).foregroundStyle(.secondary).padding(.top, 14)
+                                  }.frame(maxWidth: spacious ? .infinity : 520)
+                                  }.frame(maxWidth: .infinity, minHeight: spacious ? max(0, proxy.size.height - 90) : nil)
+                              }
+                          }'''),
+           ('''                            ShareLink(item: link.diagnosticRawReport) {
+                                          Label("Share private raw samples", systemImage: "square.and.arrow.up")
+                                      }''',
+            '''                            ShareLink(item: link.diagnosticRawReport) {
+                                          Label("Share private raw samples", systemImage: "square.and.arrow.up")
+                                      }
+                                      Button("Clear private samples", role: .destructive) { link.clearDiagnosticSamples() }
+                                          .disabled(link.phase.busy)'''),
+           ('Text("Latest daytime HR payload").font(.headline)','Text("Latest daytime HR payload (not decoded BPM)").font(.headline)')
+          ])
+          # Move standards-based decoder to a shared file so the CI tests exercise it.
+          p=Path("RingScope/RingLink.swift"); t=p.read_text()
+          a=t.index("    static func standardBPM("); b=t.index("    private func diagnosticFinished",a)
+          decoder=t[a:b].replace("static func standardBPM","static func bpm").replace("guard f & 16 != 0 ? rest >= 2 && rest.isMultiple(of: 2) : rest == 0 else","guard (f & 16 != 0 ? rest >= 2 && rest.isMultiple(of: 2) : rest == 0) else")
+          t=t[:a]+t[b:]
+          t=t.replace("Self.standardBPM(data)", "StandardHeartMeasurement.bpm(data)")
+          p.write_text(t)
+          p=Path("Shared/RingMetrics.swift")
+          p.write_text(p.read_text()+"\n// Bluetooth SIG Heart Rate Measurement (2A37), not an Oura proprietary packet.\nenum StandardHeartMeasurement {\n"+decoder+"}\n")
+          # Add synthetic regression fixtures, no real patient data.
+          p=Path("Tests/main.swift")
+          p.write_text(p.read_text()+'''
+          // Ring 5 diagnostic capture: an unknown event must not be treated as health data.
+          do {
+              var page = HistoryPage(start: 0)
+              page.captureDiagnosticSamples = true
+              try page.receive(Data([0x85, 6, 1, 0, 0, 0, 0xaa, 0xbb,
+                                     0x80, 6, 2, 0, 0, 0, 0x64, 0x08,
+                                     0x11, 1, 2]))
+              precondition(page.complete && page.events == 2 && page.records.count == 1)
+              precondition(page.diagnosticShapes["85/2"] == 1)
+              precondition(page.diagnosticShapes["80/2"] == 1)
+              precondition(page.diagnosticSamples.count == 2)
+              var privateOff = HistoryPage(start: 3)
+              try privateOff.receive(Data([0x85, 6, 1, 0, 0, 0, 0xaa, 0xbb, 0x11, 1, 1]))
+              precondition(privateOff.diagnosticSamples.isEmpty && privateOff.diagnosticOlder == 1)
+              precondition(privateOff.records.isEmpty)
+              var locked = HistoryPage(start: 0)
+              do {
+                  try locked.receive(Data([0x2f, 2, 0x2f, 1]))
+                  preconditionFailure("Authentication refusal was ignored")
+              } catch HistoryPage.Fault.authenticationRequired {}
+          }
+          precondition(StandardHeartMeasurement.bpm(Data([0,72])) == 72)
+          precondition(StandardHeartMeasurement.bpm(Data([1,44,1])) == 300)
+          precondition(StandardHeartMeasurement.bpm(Data([4,72])) == nil) // no contact
+          precondition(StandardHeartMeasurement.bpm(Data([0,72,1])) == nil)
+          precondition(StandardHeartMeasurement.bpm(Data([0x10,72,0,4])) == 72)
+          precondition(StandardHeartMeasurement.bpm(Data([0x10,72,0])) == nil)
+          precondition(StandardHeartMeasurement.bpm(Data([1,72])) == nil)
+          precondition(StandardHeartMeasurement.bpm(Data([0xe0,72])) == nil)
+          print("Diagnostic privacy, unknown event handling, and standard HR fixtures passed")
+          ''')
+          change("RingScope/RingLink.swift",[
+           ('    private var automaticDiagnosticCheck = false','''    private var automaticDiagnosticCheck = false
+              private var liveOnlyRequested = false
+              private var discoveredChannels = ""
+              func startLiveProbe() {
+                  guard !phase.busy, isActive, let id = BackgroundSync.directHardware, directProfile else { return }
+                  liveOnlyRequested = true
+                  start(.directRead, target: id)
+              }'''),
+           ('        if !inBackground, !automaticDiagnosticCheck, probeStandardHeart,',
+            '        if !inBackground, !automaticDiagnosticCheck, (probeStandardHeart || liveOnlyRequested),'),
+           ('deadline = Timer.scheduledTimer(withTimeInterval: 25, repeats: false)',
+            'deadline = Timer.scheduledTimer(withTimeInterval: liveOnlyRequested ? 120 : 25, repeats: false)'),
+           ('guard directSession, !inBackground, !automaticDiagnosticCheck else { return }',
+            'guard directSession, !inBackground, !automaticDiagnosticCheck, !liveOnlyRequested else { return }'),
+           ('"Standard heart service: \\(standardHeartStatus)",',
+            '"Standard heart service: \\(standardHeartStatus)",\n                      "Oura characteristic UUID suffixes / property flags: \\(discoveredChannels)",'),
+           ('        standardHRListening = false\n        diagnosticShapes = [:]',
+            '        standardHRListening = false\n        discoveredChannels = ""\n        diagnosticShapes = [:]'),
+           ('        collectRaw = captureRingSamples && !inBackground && !automaticDiagnosticCheck',
+            '        collectRaw = captureRingSamples && !inBackground && !automaticDiagnosticCheck && !liveOnlyRequested'),
+           ('        if !inBackground && !automaticDiagnosticCheck {\n            diagnosticReport = ""',
+            '        if !inBackground && !automaticDiagnosticCheck && !liveOnlyRequested {\n            diagnosticReport = ""'),
+           ('        automaticDiagnosticCheck = false\n        livePulse = PulsePreview()',
+            '        automaticDiagnosticCheck = false\n        liveOnlyRequested = false\n        livePulse = PulsePreview()'),
+           ('        p.discoverCharacteristics([writeID, notifyID], for: match)',
+            '        p.discoverCharacteristics(inBackground ? [writeID, notifyID] : nil, for: match)'),
+           ('        tx = s.characteristics?.first { $0.uuid == writeID && $0.properties.contains(.write) }',
+            '''        discoveredChannels = (s.characteristics ?? []).map { c in
+                      String(c.uuid.uuidString.prefix(8)) + "/" + String(c.properties.rawValue)
+                  }.sorted().joined(separator: ", ")
+                  tx = s.characteristics?.first { $0.uuid == writeID && $0.properties.contains(.write) }'''),
+           ('                directSession = true\n                note("Ring 5 read-only history test; no enrollment or key changes")',
+            '''                directSession = true
+                          if liveOnlyRequested {
+                              if let level = freshBattery {
+                                  BatteryAlerts.shared.observe(level, ring: id)
+                              }
+                              return diagnosticFinished("Standard live heart-rate test; no proprietary mode changes.")
+                          }
+                          note("Ring 5 read-only history test; no enrollment or key changes")''')
+          ])
+          change("RingScope/RingScopeApp.swift",[
+           ('                        if let bpm = link.standardHeartBPM {\n                            LabeledContent("Experimental live sample", value: "\\(bpm) BPM")\n                        }',
+            '''                        if let bpm = link.standardHeartBPM {
+                                      LabeledContent("Experimental live sample", value: "\\(bpm) BPM")
+                                  }
+                                  if link.diagnosticReady {
+                                      Button("Start live heart-rate test") {
+                                          showSession = false
+                                          link.startLiveProbe()
+                                      }.disabled(link.phase.busy)
+                                  }'''),
+           ('                                        .font(.title3.monospacedDigit()).foregroundStyle(mint)\n                                }.padding().background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))',
+            '''                                        .font(.title3.monospacedDigit()).foregroundStyle(mint)
+                                              if !link.phase.busy {
+                                                  Button { link.startLiveProbe() } label: { Image(systemName: "play.circle") }
+                                                      .accessibilityLabel("Start live heart-rate test")
+                                              }
+                                          }.padding().background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))''')
+          ])
+          change("RingScope/RingLink.swift",[
+           ('    private var diagnosticShapes: [String:Int] = [:]',
+            '    private var diagnosticShapes: [String:Int] = [:]\n    private var diagnosticCategoryCounts: [String:Int] = [:]'),
+           ('        diagnosticReport = (header + shapes + ["Page details:"] + diagnosticPageLines).joined(separator: "\\n")',
+            '''        let categories = diagnosticCategoryCounts.keys.sorted().map { "\\($0): \\(diagnosticCategoryCounts[$0] ?? 0)" }
+                  diagnosticReport = (header + shapes + ["Candidate Ring 4 sensor categories (not Ring 5 validated):"] + categories + ["Page details:"] + diagnosticPageLines).joined(separator: "\\n")'''),
+           ('        diagnosticRecognized += page.records.count','''        diagnosticRecognized += page.records.count
+                  for record in page.records { diagnosticCategoryCounts[record.category, default: 0] += 1 }'''),
+           ('        diagnosticShapes = [:]\n        diagnosticSamples = []',
+            '        diagnosticShapes = [:]\n        diagnosticCategoryCounts = [:]\n        diagnosticSamples = []')
+          ])
+          PY
+          git diff --stat
+
+      - name: Run protocol and diagnostic regression tests
+        run: |
+          set -euo pipefail
+          xcrun swiftc Shared/*.swift Tests/main.swift -o "$RUNNER_TEMP/ring-tests"
+          "$RUNNER_TEMP/ring-tests"
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $SDK_VERSION"
+          if [ "${{ inputs.runner }}" = "xcode-27" ]; then
+            python3 - "$SDK_VERSION" <<'PY'
+          import sys
+          version = tuple(int(x) for x in sys.argv[1].split(".")[:2])
+          if version < (27, 1):
+              raise SystemExit("iPhone Duo edge-to-edge requires iOS SDK 27.1 or later.")
+          PY
+          fi
+          xcodebuild \
+            -project RingScope.xcodeproj \
+            -scheme RingScope \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/RingScopeBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CURRENT_PROJECT_VERSION=38 \
+            INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone="UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight" \
+            INFOPLIST_KEY_CFBundleDisplayName="RingScope Ring 5 Beta" \
+            build
+
+      - name: Verify direct Bluetooth and background configuration
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          python3 - "$APP" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+
+          app = pathlib.Path(sys.argv[1])
+          built = plistlib.loads((app / "Info.plist").read_bytes())
+          source = plistlib.loads(pathlib.Path("RingScope/Info.plist").read_bytes())
+
+          def require(ok, text):
+              if not ok:
+                  raise SystemExit(text)
+
+          require(built.get("CFBundleIdentifier") == "com.parasadhikary.RingScope",
+                  "Unexpected bundle identifier.")
+          require(built.get("CFBundleDisplayName") == "RingScope Ring 5 Beta",
+                  "Missing test build display name.")
+          require(bool(built.get("NSBluetoothAlwaysUsageDescription")),
+                  "Missing Bluetooth permission description.")
+          require(not any(key.startswith("NSAccessorySetup") for key in built),
+                  "AccessorySetupKit is still enabled.")
+          for key in ("UIBackgroundModes", "BGTaskSchedulerPermittedIdentifiers"):
+              require(built.get(key) == source.get(key) and bool(built.get(key)),
+                      f"Background setting changed: {key}")
+          require({"bluetooth-central", "fetch"} <= set(built["UIBackgroundModes"]),
+                  "Missing Bluetooth or fetch background mode.")
+          require("com.parasadhikary.RingScope.refresh" in built["BGTaskSchedulerPermittedIdentifiers"],
+                  "Missing background refresh identifier.")
+          require((app / built["CFBundleExecutable"]).is_file(),
+                  "Missing app executable.")
+          print("Direct BLE test build verified.")
+          print("Version:", built.get("CFBundleVersion"))
+          print("Background modes:", built["UIBackgroundModes"])
+          print("Background task IDs:", built["BGTaskSchedulerPermittedIdentifiers"])
+          PY
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          lipo "$APP/$EXECUTABLE" -verify_arch arm64
+          test ! -f "$APP/embedded.mobileprovision"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/RingScopeBuild/Build/Products/Release-iphoneos/RingScope.app"
+          mkdir -p "$RUNNER_TEMP/RingScopeIPA/Payload" "$GITHUB_WORKSPACE/dist"
+          ditto "$APP" "$RUNNER_TEMP/RingScopeIPA/Payload/RingScope.app"
+          cd "$RUNNER_TEMP/RingScopeIPA"
+          zip -qry "$GITHUB_WORKSPACE/dist/RingScope-Ring5-Diagnostics.ipa" Payload
+          unzip -tq "$GITHUB_WORKSPACE/dist/RingScope-Ring5-Diagnostics.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: RingScope-Ring5-Diagnostics
+          path: dist/RingScope-Ring5-Diagnostics.ipa
+          if-no-files-found: error
+          retention-days: 14
